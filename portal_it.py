@@ -1,5 +1,5 @@
-import os
-import re
+import plataform
+import psutil
 import time
 import json
 import tempfile
