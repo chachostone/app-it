@@ -19,7 +19,8 @@ MODELO_ACTIVO = "gemini-3.5-flash-lite"
 # 1. UTILIDADES POWERSHELL E INVENTARIO DE PC
 # =====================================================================
 
-def run_ps(comando: str) -> str:
+def run_ps(comando: str) -> str:f platform.system() != "Windows":
+        return ""
     """Ejecuta un comando de PowerShell de forma segura y devuelve la salida."""
     res = subprocess.run(
         ["powershell", "-NoProfile", "-Command", comando],
