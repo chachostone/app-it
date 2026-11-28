@@ -1,4 +1,4 @@
-import plataform
+import platform
 import psutil
 import time
 import json
