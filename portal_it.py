@@ -1,12 +1,9 @@
 import os
 import re
-import platform
-import psutil
 import time
 import json
 import tempfile
 import subprocess
-import urllib.request
 from datetime import datetime
 import pandas as pd
 import streamlit as st
@@ -15,101 +12,39 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
-client = genai.Client()
+# Configura tu API Key de Gemini (toma la variable de entorno o usa la clave directa)
+API_KEY = os.environ.get("GEMINI_API_KEY", "PEGA_AQUI_TU_GEMINI_API_KEY")
+client = genai.Client(api_key=API_KEY)
 MODELO_ACTIVO = "gemini-3.5-flash-lite"
 
 # =====================================================================
-# 0. CONEXIÓN REST CON SUPABASE (SIN DEPENDENCIAS EXTRA)
-# =====================================================================
-
-def obtener_equipos_supabase() -> dict:
-    """Consulta la lista de equipos reportados en Supabase."""
-    url = st.secrets.get("SUPABASE_URL", "")
-    key = st.secrets.get("SUPABASE_KEY", "")
-    if not url or not key:
-        return {}
-
-    req = urllib.request.Request(
-        f"{url}/rest/v1/equipos_it?select=equipo,fecha_recoleccion,datos&order=actualizado_at.desc",
-        headers={
-            "apikey": key,
-            "Authorization": f"Bearer {key}"
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            filas = json.loads(resp.read().decode("utf-8"))
-            return {f["equipo"]: f["datos"] for f in filas if "datos" in f}
-    except Exception:
-        return {}
-
-
-# =====================================================================
-# 1. UTILIDADES POWERSHELL E INVENTARIO DE PC
+# 1. UTILIDADES POWERSHELL E INVENTARIO + DIAGNÓSTICO DE RENDIMIENTO
 # =====================================================================
 
 def run_ps(comando: str) -> str:
-    """Ejecuta un comando de PowerShell de forma segura y devuelve la salida."""
-    if platform.system() != "Windows":
-        return ""
+    """Ejecuta un comando de PowerShell localmente sin abrir consola visible."""
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", comando],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", comando],
         capture_output=True,
         text=True,
-        timeout=15
+        timeout=25,
+        startupinfo=startupinfo
     )
     return res.stdout.strip() or res.stderr.strip()
 
 
 @st.cache_data(ttl=60)
-def obtener_inventario_host() -> dict:
-    """Recolecta hardware del host donde corre Streamlit (Windows local o Cloud Linux)."""
-    if platform.system() != "Windows":
-        mem = psutil.virtual_memory()
-        disco = psutil.disk_usage("/")
-        uptime_hs = round((time.time() - psutil.boot_time()) / 3600, 1)
-        total_gb = round(disco.total / (1024**3), 1)
-        libre_gb = round(disco.free / (1024**3), 1)
-        usado_gb = round(disco.used / (1024**3), 1)
-
-        return {
-            "Equipo": platform.node() or "streamlit-cloud-host",
-            "Windows": f"{platform.system()} {platform.release()} (Servidor Cloud)",
-            "Version": platform.python_version(),
-            "Build": platform.machine(),
-            "UptimeHoras": uptime_hs,
-            "CPU": platform.processor() or "Virtual CPU (Streamlit Cloud)",
-            "Nucleos": psutil.cpu_count(logical=True) or 1,
-            "RAM_Total_GB": round(mem.total / (1024**3), 1),
-            "RAM_Libre_GB": round(mem.available / (1024**3), 1),
-            "DiscosFisicos": [
-                {
-                    "FriendlyName": "Cloud Virtual Volume",
-                    "MediaType": "SSD / NVMe",
-                    "HealthStatus": "Healthy",
-                    "SizeGB": total_gb
-                }
-            ],
-            "Volumenes": [
-                {
-                    "DeviceID": "/",
-                    "VolumeName": "Root Cloud",
-                    "TotalGB": total_gb,
-                    "LibreGB": libre_gb,
-                    "UsadoGB": usado_gb
-                }
-            ]
-        }
-
+def obtener_inventario_pc() -> dict:
+    """Recolecta hardware, estado de discos, procesos pesados, arranque y plan de energía."""
     cmd = """
-    $os = Get-CimInstance Win32_OperatingSystem
-    $cs = Get-CimInstance Win32_ComputerSystem
-    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-    $discos_fisicos = Get-PhysicalDisk | Select-Object FriendlyName, MediaType, HealthStatus, @{Name='SizeGB';Expression={[math]::Round($_.Size / 1GB, 1)}}
-    $volumenes = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID, VolumeName,
+    $os = Get-CimInstance Win32_OperatingSystem$cs = Get-CimInstance Win32_ComputerSystem
+    $cpu = Get-CimInstance Win32_Processor \vert{} Select-Object -First 1$discos_fisicos = Get-PhysicalDisk | Select-Object FriendlyName, MediaType, HealthStatus, @{Name='SizeGB';Expression={[math]::Round($_.Size / 1GB, 1)}}$volumenes = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID, VolumeName,
         @{Name='TotalGB';Expression={[math]::Round($_.Size / 1GB, 1)}},
         @{Name='LibreGB';Expression={[math]::Round($_.FreeSpace / 1GB, 1)}},
-        @{Name='UsadoGB';Expression={[math]::Round(($_.Size - $_.FreeSpace) / 1GB, 1)}}
+        @{Name='UsadoGB';Expression={[math]::Round(($_.Size -$_.FreeSpace) / 1GB, 1)}}
+    $startup = @(Get-CimInstance Win32_StartupCommand \vert{} Select-Object Name, Command, Location)$top_procs = @(Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='RAM_MB';Expression={[math]::Round($_.WorkingSet64 / 1MB, 1)}})$plan_energia = (powercfg /getactivescheme)
 
     [PSCustomObject]@{
         Equipo = $cs.Name
@@ -123,6 +58,10 @@ def obtener_inventario_host() -> dict:
         RAM_Libre_GB = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
         DiscosFisicos = @($discos_fisicos)
         Volumenes = @($volumenes)
+        StartupCount = $startup.Count
+        StartupApps = $startup
+        TopProcesos = $top_procs
+        PlanEnergia = $plan_energia
     } | ConvertTo-Json -Depth 4
     """
     salida = run_ps(cmd)
@@ -132,11 +71,112 @@ def obtener_inventario_host() -> dict:
         return {"error": salida}
 
 
-def obtener_datos_activos() -> dict:
-    """Devuelve el equipo seleccionado de Supabase/JSON o el inventario del host."""
-    if st.session_state.get("datos_cliente_json"):
-        return st.session_state.datos_cliente_json
-    return obtener_inventario_host()
+def analizar_cuellos_botella(info: dict) -> list[dict]:
+    """Evalúa las métricas del equipo y genera recomendaciones con herramientas específicas."""
+    hallazgos = []
+
+    ram_total = info.get("RAM_Total_GB", 1) or 1
+    ram_libre = info.get("RAM_Libre_GB", 0)
+    pct_ram = round(((ram_total - ram_libre) / ram_total) * 100, 1)
+
+    # 1. Revisión de RAM
+    top_procs = info.get("TopProcesos", [])
+    mayor_proc = f"{top_procs[0]['Name']} ({top_procs[0]['RAM_MB']} MB)" if top_procs else "N/A"
+    if pct_ram > 78:
+        hallazgos.append({
+            "nivel": "warning",
+            "titulo": f"Memoria RAM saturada ({pct_ram}% en uso)",
+            "detalle": f"Solo quedan {ram_libre} GB libres. El proceso principal es **{mayor_proc}**. Cierra pestañas/apps pesadas o audita servicios ocultos.",
+            "herramienta": "Process Explorer (Microsoft Sysinternals)",
+            "winget_id": "Microsoft.Sysinternals.ProcessExplorer"
+        })
+    else:
+        hallazgos.append({
+            "nivel": "success",
+            "titulo": f"Memoria RAM saludable ({pct_ram}% en uso)",
+            "detalle": f"Tienes {ram_libre} GB disponibles de {ram_total} GB totales. Proceso principal: {mayor_proc}.",
+            "herramienta": None,
+            "winget_id": None
+        })
+
+    # 2. Revisión de Espacio en Disco (C:)
+    volumenes = info.get("Volumenes", [])
+    disco_c = next((v for v in volumenes if v.get("DeviceID") == "C:"), volumenes[0] if volumenes else None)
+    if disco_c:
+        total_c = disco_c.get("TotalGB", 1) or 1
+        libre_c = disco_c.get("LibreGB", 0)
+        pct_libre_c = round((libre_c / total_c) * 100, 1)
+        if pct_libre_c < 15 or libre_c < 25:
+            hallazgos.append({
+                "nivel": "warning",
+                "titulo": f"Poco espacio libre en {disco_c.get('DeviceID')} ({libre_c} GB / {pct_libre_c}% libre)",
+                "detalle": "Cuando un SSD tiene menos del 15% libre pierde velocidad de escritura y paginación. Analiza qué carpetas ocupan más espacio.",
+                "herramienta": "WizTree (Analizador ultrarrápido de espacio)",
+                "winget_id": "AntibodySoftware.WizTree"
+            })
+        else:
+            hallazgos.append({
+                "nivel": "success",
+                "titulo": f"Almacenamiento óptimo en {disco_c.get('DeviceID')} ({libre_c} GB libres)",
+                "detalle": f"Margen libre del {pct_libre_c}%, suficiente para el correcto rendimiento del SSD.",
+                "herramienta": None,
+                "winget_id": None
+            })
+
+    # 3. Salud Física de Discos
+    discos_mal = [d for d in info.get("DiscosFisicos", []) if d.get("HealthStatus") not in ("Healthy", "Correcto", None)]
+    if discos_mal:
+        hallazgos.append({
+            "nivel": "error",
+            "titulo": "Alerta en salud física de unidad de almacenamiento",
+            "detalle": f"Se detectó un estado anormal en: {discos_mal[0].get('FriendlyName')}. Revisa los valores S.M.A.R.T. y respalda tus datos.",
+            "herramienta": "CrystalDiskInfo",
+            "winget_id": "CrystalDewWorld.CrystalDiskInfo"
+        })
+
+    # 4. Programas al inicio de Windows
+    startup_cnt = info.get("StartupCount", 0)
+    if startup_cnt > 8:
+        hallazgos.append({
+            "nivel": "warning",
+            "titulo": f"Inicio de Windows sobrecargado ({startup_cnt} programas registrados)",
+            "detalle": "Demasiadas aplicaciones arrancan junto con Windows y consumen CPU/RAM en segundo plano.",
+            "herramienta": "Autoruns (Microsoft Sysinternals)",
+            "winget_id": "Microsoft.Sysinternals.Autoruns"
+        })
+
+    # 5. Tiempo encendida (Uptime / Inicio Rápido)
+    uptime = info.get("UptimeHoras", 0)
+    if uptime > 72:
+        hallazgos.append({
+            "nivel": "warning",
+            "titulo": f"Equipo sin reiniciar hace {uptime} horas",
+            "detalle": "El 'Inicio Rápido' de Windows guarda el estado del kernel al apagar. Usa 'Reiniciar' en Windows para limpiar memoria y drivers.",
+            "herramienta": None,
+            "winget_id": None
+        })
+
+    # 6. Plan de Energía
+    plan = info.get("PlanEnergia", "")
+    if "a1841308-3541-4fab-bc81-f71556f20b4a" in plan.lower() or "economizador" in plan.lower() or "power saver" in plan.lower():
+        hallazgos.append({
+            "nivel": "warning",
+            "titulo": "Plan de energía en modo Economizador",
+            "detalle": "El procesador está limitado para ahorrar batería/energía, reduciendo la velocidad general.",
+            "herramienta": "Activar Alto Rendimiento (integrado en Pestaña 2)",
+            "winget_id": None
+        })
+
+    # 7. Mantenimiento preventivo de apps y drivers
+    hallazgos.append({
+        "nivel": "info",
+        "titulo": "Actualización de aplicaciones y runtimes",
+        "detalle": "Mantener navegadores y programas al día corrige fugas de memoria y mejora la estabilidad.",
+        "herramienta": "UniGetUI (Gestor visual de actualizaciones)",
+        "winget_id": "MartiCliment.UniGetUI"
+    })
+
+    return hallazgos
 
 
 def generar_pdf_reporte(texto_reporte: str) -> bytes:
@@ -144,7 +184,7 @@ def generar_pdf_reporte(texto_reporte: str) -> bytes:
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 14)
-    pdf.cell(0, 10, "Reporte Tecnico de Diagnostico IT", ln=True)
+    pdf.cell(0, 10, "Reporte Tecnico de Diagnostico y Optimizacion PC", ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.cell(0, 8, f"Generado el: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ln=True)
     pdf.ln(4)
@@ -156,74 +196,61 @@ def generar_pdf_reporte(texto_reporte: str) -> bytes:
 
 
 # =====================================================================
-# 2. HERRAMIENTAS DEL AGENTE 1 (SOPORTE LOCAL O TELEMETRÍA SUPABASE)
+# 2. HERRAMIENTAS DEL AGENTE 1 (DIAGNÓSTICO DE LENTITUD Y OPTIMIZACIÓN)
 # =====================================================================
 
 def probar_red(destino: str = "8.8.8.8") -> str:
-    """Prueba conectividad (ping) y latencia desde la telemetría cargada o equipo local."""
-    datos_json = st.session_state.get("datos_cliente_json")
-    if datos_json and "Red" in datos_json:
-        return json.dumps(datos_json["Red"], ensure_ascii=False)
-
+    """Prueba conectividad real (ping) y latencia hacia una IP o dominio."""
     if not re.match(r"^[a-zA-Z0-9\.\-]{3,50}$", destino):
         return json.dumps({"error": "Destino inválido."})
     cmd = f"Test-Connection -ComputerName {destino} -Count 2 | Select-Object Address, ResponseTime | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"online": False, "destino": destino, "nota": "Selecciona un equipo en el panel izquierdo."})
+    return salida if salida else json.dumps({"online": False, "destino": destino})
 
 
 def revisar_servicio(nombre_servicio: str) -> str:
-    """Consulta el estado de un servicio de Windows (ej. Spooler, Dnscache, wuauserv)."""
-    datos_json = st.session_state.get("datos_cliente_json")
-    if datos_json and "Servicios" in datos_json:
-        for srv in datos_json["Servicios"]:
-            if srv.get("Name", "").lower() == nombre_servicio.lower():
-                return json.dumps(srv, ensure_ascii=False)
-        return json.dumps({"servicio": nombre_servicio, "servicios_recolectados": datos_json["Servicios"]}, ensure_ascii=False)
-
+    """Consulta el estado real de un servicio de Windows (ej. Spooler, Dnscache, wuauserv, SysMain)."""
     if not re.match(r"^[a-zA-Z0-9_\-]{2,40}$", nombre_servicio):
         return json.dumps({"error": "Nombre de servicio inválido."})
     cmd = f"Get-Service -Name '{nombre_servicio}' -ErrorAction SilentlyContinue | Select-Object Name, DisplayName, Status | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio, "nota": "Selecciona un equipo en el panel izquierdo."})
+    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio})
 
 
 def revisar_estado_general() -> str:
-    """Devuelve uso actual de CPU, RAM, discos y últimos errores críticos de Windows."""
-    datos_json = st.session_state.get("datos_cliente_json")
-    if datos_json:
-        return json.dumps({
-            "inventario": datos_json,
-            "ultimos_errores": datos_json.get("UltimosErrores", [])
-        }, ensure_ascii=False)
-
-    info = obtener_inventario_host()
+    """Devuelve hardware, top procesos consumidores de RAM, apps de inicio y últimos errores críticos."""
+    info = obtener_inventario_pc()
     cmd_eventos = """
     Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2} -MaxEvents 3 -ErrorAction SilentlyContinue |
-    Select-Object TimeCreated, Id, ProviderName, @{Name='Mensaje';Expression={$_.Message.Substring(0, [Math]::Min(120, $_.Message.Length))}} |
+    Select-Object TimeCreated, Id, ProviderName, @{Name='Mensaje';Expression={$_.Message.Substring(0, [Math]::Min(120,$_.Message.Length))}} |
     ConvertTo-Json
     """
     eventos = run_ps(cmd_eventos)
-    return json.dumps({"inventario": info, "ultimos_errores": eventos or "Sin eventos Windows (Entorno Cloud)"}, ensure_ascii=False)
+    return json.dumps({"inventario": info, "ultimos_errores": eventos}, ensure_ascii=False)
 
 
+# Acciones rápidas de optimización en 1 clic
 def reparar_dns() -> str:
-    res = run_ps("Clear-DnsClientCache; 'Caché DNS vaciada correctamente.'")
-    return res if res else "Ejecuta 'ipconfig /flushdns' en el equipo destino (acción remota bloqueada desde navegador)."
+    return run_ps("Clear-DnsClientCache; 'Caché DNS vaciada correctamente.'")
 
 def reiniciar_impresion() -> str:
-    res = run_ps("Restart-Service -Name Spooler -Force; 'Servicio de cola de impresión reiniciado.'")
-    return res if res else "Ejecuta 'Restart-Service Spooler' en el equipo destino (acción remota bloqueada desde navegador)."
+    return run_ps("Restart-Service -Name Spooler -Force; 'Servicio de cola de impresión reiniciado.'")
 
 def limpiar_temporales() -> str:
     cmd = """
-    $antes = (Get-ChildItem $env:TEMP -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    $antes = (Get-ChildItem$env:TEMP -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
     Remove-Item "$env:TEMP\\*" -Recurse -Force -ErrorAction SilentlyContinue
     $liberadoMB = [math]::Round($antes / 1MB, 1)
     "Limpieza completada. Se liberaron aprox. $liberadoMB MB de archivos temporales."
     """
-    res = run_ps(cmd)
-    return res if res else "Ejecuta la limpieza de temporales localmente en el equipo Windows."
+    return run_ps(cmd)
+
+def activar_alto_rendimiento() -> str:
+    return run_ps("powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c; 'Plan de energía cambiado a Alto Rendimiento.'")
+
+def instalar_via_winget(winget_id: str) -> str:
+    cmd = f"winget install --id {winget_id} -e --accept-source-agreements --accept-package-agreements"
+    return run_ps(cmd)
 
 
 # =====================================================================
@@ -239,28 +266,18 @@ class DiagnosticoTicket(BaseModel):
 
 
 def check_host_status(hostname: str) -> str:
-    """Verifica conectividad y uptime de un equipo corporativo en la red."""
-    if not re.match(r"^[A-Z0-9\-]{3,20}$", hostname.upper()):
+    """Verifica conectividad real (ping) hacia un host en la red."""
+    if not re.match(r"^[a-zA-Z0-9\.\-]{2,30}$", hostname):
         return json.dumps({"error": "Formato de hostname inválido."})
 
     if "logs_triage" in st.session_state:
-        st.session_state.logs_triage.append(f"Ping / Uptime verificado en `{hostname.upper()}`")
+        st.session_state.logs_triage.append(f"Ping real ejecutado hacia `{hostname.upper()}`")
 
-    equipos_cloud = obtener_equipos_supabase()
-    if hostname.upper() in equipos_cloud:
-        eq = equipos_cloud[hostname.upper()]
-        return json.dumps({
-            "online": eq.get("Red", {}).get("Online", True),
-            "latencia_ms": eq.get("Red", {}).get("LatenciaMs", 5),
-            "uptime_horas": eq.get("UptimeHoras", 0),
-            "ultimo_reporte": eq.get("FechaRecoleccion")
-        })
-
-    db_simulada = {
-        "PC-FIN-04": {"online": True, "latencia_ms": 4, "uptime_dias": 12},
-        "SRV-FILES-02": {"online": False, "latencia_ms": None, "error": "Request timed out"}
-    }
-    return json.dumps(db_simulada.get(hostname.upper(), {"online": True, "latencia_ms": 15, "uptime_dias": 2}))
+    cmd = f"Test-Connection -ComputerName '{hostname}' -Count 1 -ErrorAction SilentlyContinue | Select-Object Address, ResponseTime | ConvertTo-Json"
+    salida = run_ps(cmd)
+    if salida:
+        return salida
+    return json.dumps({"online": False, "host": hostname.upper(), "error": "Sin respuesta (Timeout)"})
 
 
 def check_ad_user_status(username: str) -> str:
@@ -279,72 +296,34 @@ def check_ad_user_status(username: str) -> str:
 
 
 # =====================================================================
-# 4. INTERFAZ WEB UNIFICADA (SIDEBAR SUPABASE + 4 PESTAÑAS)
+# 4. INTERFAZ WEB LOCAL (4 PESTAÑAS)
 # =====================================================================
 
-st.set_page_config(page_title="Portal Integral IT", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Asistente de Optimización y Soporte IT", page_icon="🛡️", layout="wide")
 
-with st.sidebar:
-    st.header("📡 Equipos Conectados (Supabase)")
-    col_sb1, col_sb2 = st.columns([3, 1])
-    with col_sb2:
-        if st.button("🔄", help="Actualizar lista desde Supabase"):
-            st.rerun()
-
-    equipos_db = obtener_equipos_supabase()
-    opciones = ["☁️ Servidor Cloud (Local)"] + list(equipos_db.keys())
-
-    seleccion = st.selectbox("Selecciona el equipo a auditar:", opciones)
-
-    if seleccion != "☁️ Servidor Cloud (Local)" and seleccion in equipos_db:
-        st.session_state.datos_cliente_json = equipos_db[seleccion]
-        st.caption(f"Último reporte: `{equipos_db[seleccion].get('FechaRecoleccion', 'N/A')}`")
-    else:
-        if "manual_json_cargado" not in st.session_state:
-            st.session_state.datos_cliente_json = None
-
-    st.divider()
-    with st.expander("📂 Carga manual de respaldo (.json)"):
-        archivo_json = st.file_uploader("Subir JSON offline", type=["json"])
-        if archivo_json is not None:
-            try:
-                contenido = json.load(archivo_json)
-                if "Equipo" in contenido and "Windows" in contenido:
-                    st.session_state.datos_cliente_json = contenido
-                    st.session_state.manual_json_cargado = True
-                    st.success(f"Cargado: `{contenido['Equipo']}`")
-            except Exception as e:
-                st.error(f"Error: {e}")
-
-st.title("🛡️ Portal Integral de Soporte y Automatización IT")
-st.caption("Telemetría centralizada en tiempo real, inventario descargable y Agente Clasificador de Tickets Nivel 3.")
-
-if st.session_state.get("datos_cliente_json"):
-    d_cli = st.session_state.datos_cliente_json
-    st.success(f"🖥️ Auditando equipo Windows en tiempo real: **{d_cli.get('Equipo')}** (Última sincronización: {d_cli.get('FechaRecoleccion', 'N/A')})")
-elif platform.system() != "Windows":
-    st.info("☁️ Viendo contenedor Cloud. Selecciona un equipo Windows en el menú lateral izquierdo o ejecuta el agente en una PC.")
+st.title("🛡️ Portal de Optimización y Diagnóstico de PC")
+st.caption("Detección automática de cuellos de botella, recomendaciones de herramientas, optimización en 1 clic y Agente IA.")
 
 tab_equipo, tab_usuario, tab_triage, tab_bench = st.tabs([
-    "🖥️ Mi Equipo y Reportes",
-    "🩺 Ayuda al Usuario (Agente Local)",
-    "🎫 Triage de Tickets Nivel 3 (Agente AD/Red)",
+    "🖥️ Salud de mi PC y Mejoras",
+    "🩺 Asistente IA y Optimización",
+    "🎫 Triage de Tickets Nivel 3",
     "⚡ Benchmark PC"
 ])
 
 # ---------------------------------------------------------------------
-# PESTAÑA 1: MI EQUIPO + DESCARGA TXT Y PDF
+# PESTAÑA 1: SALUD DE MI PC, PANEO DE MEJORAS Y HERRAMIENTAS SUGERIDAS
 # ---------------------------------------------------------------------
 with tab_equipo:
     col_h1, col_h2 = st.columns([3, 1])
     with col_h1:
-        st.subheader("Inventario de Hardware y Sistema Operativo")
+        st.subheader("Paneo General de Hardware y Rendimiento")
     with col_h2:
-        if st.button("🔄 Refrescar Datos", use_container_width=True):
+        if st.button("🔄 Re-escanear PC", use_container_width=True):
             st.cache_data.clear()
             st.rerun()
 
-    info = obtener_datos_activos()
+    info = obtener_inventario_pc()
 
     if "error" in info:
         st.error(f"Error leyendo sistema: {info['error']}")
@@ -353,9 +332,9 @@ with tab_equipo:
         c1.metric("Sistema Operativo", info.get("Windows", "Windows").replace("Microsoft ", ""))
         c2.metric("Compilación (Build)", f"{info.get('Build', 'N/A')}", f"v{info.get('Version', '')}")
         c3.metric("Memoria RAM", f"{info.get('RAM_Total_GB', 0)} GB", f"{info.get('RAM_Libre_GB', 0)} GB libres")
-        c4.metric("Tiempo Encendida", f"{info.get('UptimeHoras', 0)} hs", f"{info.get('Nucleos', 0)} núcleos")
+        c4.metric("Tiempo Encendida", f"{info.get('UptimeHoras', 0)} hs", f"{info.get('StartupCount', 0)} apps al inicio")
 
-        st.info(f"**CPU:** {info.get('CPU', 'N/A')}  |  **Host:** `{info.get('Equipo', 'N/A')}`")
+        st.info(f"**CPU:** {info.get('CPU', 'N/A')} ({info.get('Nucleos', 0)} núcleos)  |  **Equipo:** `{info.get('Equipo', 'N/A')}`")
 
         ram_total = info.get("RAM_Total_GB", 1) or 1
         ram_libre = info.get("RAM_Libre_GB", 0)
@@ -366,269 +345,8 @@ with tab_equipo:
 
         st.divider()
 
-        col_ssd, col_part = st.columns(2)
-        with col_ssd:
-            st.subheader("💾 Discos Físicos (SSD / NVMe)")
-            discos = info.get("DiscosFisicos", [])
-            if discos:
-                df_discos = pd.DataFrame(discos)
-                df_discos.columns = ["Modelo", "Tipo", "Salud", "Capacidad (GB)"]
-                st.dataframe(df_discos, use_container_width=True, hide_index=True)
+        # SECCIÓN NUEVA: PANEO DE QUÉ SE PUEDE MEJORAR Y QUÉ HERRAMIENTA USAR
+        st.subheader("🔍 Qué se puede mejorar y Herramientas Sugeridas")
+        hallazgos = analizar_cuellos_botella(info)
 
-        with col_part:
-            st.subheader("📊 Espacio Usado vs. Libre")
-            volumenes = info.get("Volumenes", [])
-            if volumenes:
-                df_vol = pd.DataFrame(volumenes)
-                df_chart = df_vol.set_index("DeviceID")[["UsadoGB", "LibreGB"]]
-                df_chart.columns = ["Usado (GB)", "Libre (GB)"]
-                st.bar_chart(df_chart, color=["#FF6B6B", "#4ECDC4"])
-
-        st.divider()
-        st.subheader("📤 Compartir o Descargar Ficha Técnica")
-
-        resumen_discos_txt = "\n".join([
-            f"  - {d.get('FriendlyName')} ({d.get('MediaType')}, {d.get('SizeGB')} GB) - Salud: {d.get('HealthStatus')}"
-            for d in info.get("DiscosFisicos", [])
-        ])
-        resumen_vol_txt = "\n".join([
-            f"  - Unidad {v.get('DeviceID')} {v.get('VolumeName') or ''}: {v.get('LibreGB')} GB libres de {v.get('TotalGB')} GB"
-            for v in info.get("Volumenes", [])
-        ])
-
-        reporte_texto = f"""=== FICHA TECNICA DE EQUIPO ===
-Equipo: {info.get('Equipo')}
-Sistema: {info.get('Windows')} (Build {info.get('Build')})
-CPU: {info.get('CPU')} ({info.get('Nucleos')} nucleos)
-RAM: {ram_usada} GB usados / {ram_total} GB totales ({ram_libre} GB libres)
-Tiempo activo: {info.get('UptimeHoras')} horas
-Unidades Fisicas:
-{resumen_discos_txt}
-Particiones:
-{resumen_vol_txt}
-==============================="""
-
-        st.code(reporte_texto, language="text")
-
-        col_dl1, col_dl2 = st.columns(2)
-        with col_dl1:
-            st.download_button(
-                label="📄 Descargar Reporte en TXT",
-                data=reporte_texto,
-                file_name=f"reporte_{info.get('Equipo', 'pc')}.txt",
-                mime="text/plain",
-                use_container_width=True
-            )
-        with col_dl2:
-            pdf_bytes = generar_pdf_reporte(reporte_texto)
-            st.download_button(
-                label="📕 Descargar Reporte en PDF",
-                data=pdf_bytes,
-                file_name=f"reporte_{info.get('Equipo', 'pc')}.pdf",
-                mime="application/pdf",
-                use_container_width=True
-            )
-
-
-# ---------------------------------------------------------------------
-# PESTAÑA 2: AGENTE 1 - ASISTENTE DE DIAGNÓSTICO IA
-# ---------------------------------------------------------------------
-with tab_usuario:
-    st.subheader("🩺 Diagnóstico Guiado para el Usuario")
-    st.write("Selecciona un problema común o escribe qué sucede en el equipo seleccionado:")
-
-    b1, b2, b3 = st.columns(3)
-    prompt_rapido = ""
-    if b1.button("🌐 Internet lento o sin conexión", use_container_width=True):
-        prompt_rapido = "Tengo problemas con internet o está muy lento. Revisa mi conexión y estado de red."
-    if b2.button("🐢 La PC anda lenta o pesada", use_container_width=True):
-        prompt_rapido = "Siento la computadora lenta. Revisa mi RAM, espacio en disco, tiempo encendida y errores de Windows."
-    if b3.button("🖨️ No funciona la impresora", use_container_width=True):
-        prompt_rapido = "No puedo imprimir. Revisa el servicio de impresión (Spooler) en Windows."
-
-    consulta_usuario = st.text_input(
-        "Describe el síntoma:",
-        value=prompt_rapido,
-        placeholder="Ej: Se me corta el Wi-Fi o tengo poco espacio en C:"
-    )
-
-    if st.button("🔍 Analizar Equipo", type="primary") or prompt_rapido:
-        texto_final = prompt_rapido or consulta_usuario
-        if not texto_final.strip():
-            st.warning("Escribe o selecciona un problema.")
-        else:
-            with st.spinner("Analizando telemetría del equipo..."):
-                try:
-                    instrucciones = (
-                        "Eres un asistente amigable de soporte técnico para usuarios de Windows. "
-                        "Usa las herramientas disponibles para revisar la telemetría del equipo antes de responder. "
-                        "Habla en lenguaje claro y sin tecnicismos innecesarios. Estructura tu respuesta en:\n"
-                        "1. **Qué revisé en tu PC**\n"
-                        "2. **Qué encontré**\n"
-                        "3. **Pasos simples para solucionarlo**"
-                    )
-                    resp = client.models.generate_content(
-                        model=MODELO_ACTIVO,
-                        contents=texto_final,
-                        config=types.GenerateContentConfig(
-                            system_instruction=instrucciones,
-                            tools=[probar_red, revisar_servicio, revisar_estado_general],
-                            temperature=0.1,
-                        ),
-                    )
-                    st.success("¡Revisión completada!")
-                    st.markdown(resp.text)
-                except Exception as e:
-                    st.error(f"Error en el asistente: {e}")
-
-    st.divider()
-    st.subheader("🧰 Reparaciones Seguras en 1 Clic")
-    r1, r2, r3 = st.columns(3)
-    with r1:
-        if st.button("🔄 Limpiar Caché DNS", use_container_width=True):
-            st.toast(reparar_dns(), icon="✅")
-    with r2:
-        if st.button("🖨️ Reiniciar Cola de Impresión", use_container_width=True):
-            st.toast(reiniciar_impresion(), icon="✅")
-    with r3:
-        if st.button("🧹 Borrar Archivos Temporales", use_container_width=True):
-            with st.spinner("Limpiando..."):
-                st.toast(limpiar_temporales(), icon="✅")
-
-
-# ---------------------------------------------------------------------
-# PESTAÑA 3: AGENTE 2 - TRIAGE DE TICKETS NIVEL 3 (AD / RED / JSON)
-# ---------------------------------------------------------------------
-with tab_triage:
-    st.subheader("🎫 Agente Clasificador de Tickets (Nivel 3)")
-    st.write("Analiza tickets entrantes, consulta Active Directory / hosts reportados en Supabase y devuelve el JSON estructurado.")
-
-    col_ej1, col_ej2 = st.columns(2)
-    ticket_preset = (
-        "Usuario: jperez | Equipo: PC-FIN-04. "
-        "Mensaje: 'Buen día, volví de vacaciones y no puedo entrar a mi sesión ni a las "
-        "carpetas compartidas. Me dice error de autenticación o red.'"
-    )
-    if col_ej1.button("Cargar ejemplo: Cuenta bloqueada (jperez)", use_container_width=True):
-        st.session_state.ticket_input = ticket_preset
-    if col_ej2.button("Cargar ejemplo: Servidor caído (SRV-FILES-02)", use_container_width=True):
-        st.session_state.ticket_input = (
-            "Usuario: mgarcia | Equipo: SRV-FILES-02. "
-            "Mensaje: 'Nadie en el piso puede acceder al servidor de archivos compartido desde hace 10 minutos.'"
-        )
-
-    ticket_texto = st.text_area(
-        "Contenido del Ticket entrante:",
-        value=st.session_state.get("ticket_input", ticket_preset),
-        height=100
-    )
-
-    if st.button("🤖 Procesar Ticket con Agente Nivel 3", type="primary"):
-        if not ticket_texto.strip():
-            st.warning("Ingresa el texto de un ticket.")
-        else:
-            st.session_state.logs_triage = []
-            with st.spinner("Investigando en Active Directory y red corporativa..."):
-                try:
-                    sys_triage = (
-                        "Eres un Ingeniero de Soporte IT Nivel 3 automatizado. "
-                        "Analiza el ticket, ejecuta las herramientas de diagnóstico necesarias "
-                        "para encontrar la causa raíz y concluye con un resumen técnico preciso."
-                    )
-                    resp_diag = client.models.generate_content(
-                        model=MODELO_ACTIVO,
-                        contents=ticket_texto,
-                        config=types.GenerateContentConfig(
-                            system_instruction=sys_triage,
-                            tools=[check_host_status, check_ad_user_status],
-                            temperature=0.1,
-                        ),
-                    )
-
-                    prompt_json = f"""
-                    Basado en este ticket original: '{ticket_texto}'
-                    Y en los hallazgos obtenidos: '{resp_diag.text}'
-                    Genera el objeto JSON final de clasificación y diagnóstico.
-                    """
-                    ficha_json = client.models.generate_content(
-                        model=MODELO_ACTIVO,
-                        contents=prompt_json,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=DiagnosticoTicket,
-                            temperature=0.0,
-                        ),
-                    )
-
-                    datos_ticket = json.loads(ficha_json.text)
-
-                    col_res1, col_res2 = st.columns([1, 1])
-                    with col_res1:
-                        st.success("Diagnóstico de Ingeniería")
-                        if st.session_state.logs_triage:
-                            for paso in st.session_state.logs_triage:
-                                st.info(f"⚙️ {paso}")
-                        st.write(f"**Categoría:** `{datos_ticket['categoria']}`  |  **Prioridad:** `{datos_ticket['prioridad']}`")
-                        st.write(f"**Causa Raíz:** {datos_ticket['causa_raiz']}")
-                        st.write(f"**Acción Recomendada:** {datos_ticket['accion_recomendada']}")
-                        if datos_ticket["requiere_aprobacion_humana"]:
-                            st.warning("⚠️ Requiere aprobación de un técnico antes de ejecutar cambios.")
-
-                    with col_res2:
-                        st.subheader("Payload JSON (ServiceNow / Jira)")
-                        st.json(datos_ticket)
-
-                except Exception as e:
-                    st.error(f"Error procesando el ticket: {e}")
-
-
-# ---------------------------------------------------------------------
-# PESTAÑA 4: BENCHMARK DE VELOCIDAD
-# ---------------------------------------------------------------------
-with tab_bench:
-    st.subheader("⚡ Prueba de Rendimiento de CPU y SSD")
-    st.write("Mide la capacidad de cálculo y tasa de transferencia del host donde corre la app.")
-
-    if st.button("▶️ Iniciar Benchmark", type="primary"):
-        with st.spinner("Ejecutando test de CPU y 150 MB en disco..."):
-            t0 = time.perf_counter()
-            _ = sum(i * i for i in range(20_000_000))
-            cpu_seg = round(time.perf_counter() - t0, 3)
-
-            archivo_temp = os.path.join(tempfile.gettempdir(), "bench_portal_it.bin")
-            datos = os.urandom(150 * 1024 * 1024)
-
-            tw0 = time.perf_counter()
-            with open(archivo_temp, "wb") as f:
-                f.write(datos)
-                f.flush()
-                os.fsync(f.fileno())
-            vel_escritura = round(150 / (time.perf_counter() - tw0), 1)
-
-            tr0 = time.perf_counter()
-            with open(archivo_temp, "rb") as f:
-                _ = f.read()
-            vel_lectura = round(150 / (time.perf_counter() - tr0), 1)
-
-            if os.path.exists(archivo_temp):
-                os.remove(archivo_temp)
-
-            st.session_state.bench_data = {
-                "cpu": cpu_seg,
-                "escritura": vel_escritura,
-                "lectura": vel_lectura
-            }
-
-    if "bench_data" in st.session_state:
-        b = st.session_state.bench_data
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Cálculo CPU (20M ops)", f"{b['cpu']} s", "Menor es más rápido")
-        m2.metric("Escritura SSD", f"{b['escritura']} MB/s")
-        m3.metric("Lectura SSD", f"{b['lectura']} MB/s")
-
-        df_vel = pd.DataFrame({
-            "Operación": ["Escritura Secuencial", "Lectura Secuencial"],
-            "Velocidad (MB/s)": [b["escritura"], b["lectura"]]
-        }).set_index("Operación")
-
-        st.bar_chart(df_vel, color="#4ECDC4")
+        for idx
