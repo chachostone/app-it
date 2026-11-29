@@ -1,3 +1,5 @@
+import os
+import re
 import platform
 import psutil
 import time
@@ -20,9 +22,9 @@ MODELO_ACTIVO = "gemini-3.5-flash-lite"
 # =====================================================================
 
 def run_ps(comando: str) -> str:
+    """Ejecuta un comando de PowerShell de forma segura y devuelve la salida."""
     if platform.system() != "Windows":
         return ""
-    """Ejecuta un comando de PowerShell de forma segura y devuelve la salida."""
     res = subprocess.run(
         ["powershell", "-NoProfile", "-Command", comando],
         capture_output=True,
@@ -34,7 +36,44 @@ def run_ps(comando: str) -> str:
 
 @st.cache_data(ttl=60)
 def obtener_inventario_pc() -> dict:
-    """Recolecta hardware, edición de Windows, RAM y SSDs."""
+    """Recolecta hardware, edición de Windows/Linux, RAM y discos."""
+    if platform.system() != "Windows":
+        mem = psutil.virtual_memory()
+        disco = psutil.disk_usage("/")
+        uptime_hs = round((time.time() - psutil.boot_time()) / 3600, 1)
+        total_gb = round(disco.total / (1024**3), 1)
+        libre_gb = round(disco.free / (1024**3), 1)
+        usado_gb = round(disco.used / (1024**3), 1)
+
+        return {
+            "Equipo": platform.node() or "streamlit-cloud-host",
+            "Windows": f"{platform.system()} {platform.release()} (Cloud)",
+            "Version": platform.python_version(),
+            "Build": platform.machine(),
+            "UptimeHoras": uptime_hs,
+            "CPU": platform.processor() or "Virtual CPU (Streamlit Cloud)",
+            "Nucleos": psutil.cpu_count(logical=True) or 1,
+            "RAM_Total_GB": round(mem.total / (1024**3), 1),
+            "RAM_Libre_GB": round(mem.available / (1024**3), 1),
+            "DiscosFisicos": [
+                {
+                    "FriendlyName": "Cloud Virtual Volume",
+                    "MediaType": "SSD / NVMe",
+                    "HealthStatus": "Healthy",
+                    "SizeGB": total_gb
+                }
+            ],
+            "Volumenes": [
+                {
+                    "DeviceID": "/",
+                    "VolumeName": "Root Cloud",
+                    "TotalGB": total_gb,
+                    "LibreGB": libre_gb,
+                    "UsadoGB": usado_gb
+                }
+            ]
+        }
+
     cmd = """
     $os = Get-CimInstance Win32_OperatingSystem
     $cs = Get-CimInstance Win32_ComputerSystem
@@ -93,7 +132,7 @@ def probar_red(destino: str = "8.8.8.8") -> str:
         return json.dumps({"error": "Destino inválido."})
     cmd = f"Test-Connection -ComputerName {destino} -Count 2 | Select-Object Address, ResponseTime | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"online": False, "destino": destino})
+    return salida if salida else json.dumps({"online": False, "destino": destino, "nota": "Comando PowerShell no disponible en entorno Cloud"})
 
 
 def revisar_servicio(nombre_servicio: str) -> str:
@@ -102,7 +141,7 @@ def revisar_servicio(nombre_servicio: str) -> str:
         return json.dumps({"error": "Nombre de servicio inválido."})
     cmd = f"Get-Service -Name '{nombre_servicio}' -ErrorAction SilentlyContinue | Select-Object Name, DisplayName, Status | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio})
+    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio, "nota": "Servicios de Windows no disponibles en entorno Cloud"})
 
 
 def revisar_estado_general() -> str:
@@ -114,15 +153,17 @@ def revisar_estado_general() -> str:
     ConvertTo-Json
     """
     eventos = run_ps(cmd_eventos)
-    return json.dumps({"inventario": info, "ultimos_errores": eventos}, ensure_ascii=False)
+    return json.dumps({"inventario": info, "ultimos_errores": eventos or "Sin eventos Windows (Entorno Cloud)"}, ensure_ascii=False)
 
 
 # Acciones rápidas de reparación
 def reparar_dns() -> str:
-    return run_ps("Clear-DnsClientCache; 'Caché DNS vaciada correctamente.'")
+    res = run_ps("Clear-DnsClientCache; 'Caché DNS vaciada correctamente.'")
+    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
 
 def reiniciar_impresion() -> str:
-    return run_ps("Restart-Service -Name Spooler -Force; 'Servicio de cola de impresión reiniciado.'")
+    res = run_ps("Restart-Service -Name Spooler -Force; 'Servicio de cola de impresión reiniciado.'")
+    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
 
 def limpiar_temporales() -> str:
     cmd = """
@@ -131,7 +172,8 @@ def limpiar_temporales() -> str:
     $liberadoMB = [math]::Round($antes / 1MB, 1)
     "Limpieza completada. Se liberaron aprox. $liberadoMB MB de archivos temporales."
     """
-    return run_ps(cmd)
+    res = run_ps(cmd)
+    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
 
 
 # =====================================================================
