@@ -17,6 +17,52 @@ from google.genai import types
 client = genai.Client()
 MODELO_ACTIVO = "gemini-3.5-flash-lite"
 
+# Script recolector embebido para descarga directa desde la web
+SCRIPT_RECOLECTOR_PS1 = r"""$ErrorActionPreference = "SilentlyContinue"
+Write-Host "Recolectando inventario de hardware y estado del sistema..." -ForegroundColor Cyan
+
+$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+
+$discos_fisicos = Get-PhysicalDisk | Select-Object FriendlyName, MediaType, HealthStatus, @{Name='SizeGB';Expression={[math]::Round($_.Size / 1GB, 1)}}
+$volumenes = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID, VolumeName,
+    @{Name='TotalGB';Expression={[math]::Round($_.Size / 1GB, 1)}},
+    @{Name='LibreGB';Expression={[math]::Round($_.FreeSpace / 1GB, 1)}},
+    @{Name='UsadoGB';Expression={[math]::Round(($_.Size - $_.FreeSpace) / 1GB, 1)}}
+
+$ping_google = Test-Connection -ComputerName 8.8.8.8 -Count 2
+$red_ok = ($null -ne $ping_google)
+$latencia = if ($red_ok) { [math]::Round(($ping_google | Measure-Object -Property ResponseTime -Average).Average, 1) } else { $null }
+
+$servicios = Get-Service -Name "Spooler", "Dnscache", "wuauserv" | Select-Object Name, DisplayName, @{Name='Status';Expression={$_.Status.ToString()}}
+$eventos = Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2} -MaxEvents 5 |
+    Select-Object @{Name='Fecha';Expression={$_.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")}}, Id, ProviderName, @{Name='Mensaje';Expression={$_.Message.Substring(0, [Math]::Min(150, $_.Message.Length))}}
+
+$reporte = [PSCustomObject]@{
+    FechaRecoleccion = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    Equipo           = $cs.Name
+    Windows          = $os.Caption
+    Version          = $os.Version
+    Build            = $os.BuildNumber
+    UptimeHoras      = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+    CPU              = $cpu.Name.Trim()
+    Nucleos          = $cpu.NumberOfCores
+    RAM_Total_GB     = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+    RAM_Libre_GB     = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    DiscosFisicos    = @($discos_fisicos)
+    Volumenes        = @($volumenes)
+    Red              = @{ Online = $red_ok; Destino = "8.8.8.8"; LatenciaMs = $latencia }
+    Servicios        = @($servicios)
+    UltimosErrores   = @($eventos)
+}
+
+$ruta_salida = Join-Path ([Environment]::GetFolderPath("Desktop")) "diagnostico_$($cs.Name).json"
+$reporte | ConvertTo-Json -Depth 5 | Out-File -FilePath $ruta_salida -Encoding utf8
+Write-Host "Archivo generado en: $ruta_salida" -ForegroundColor Green
+Start-Sleep -Seconds 3
+"""
+
 # =====================================================================
 # 1. UTILIDADES POWERSHELL E INVENTARIO DE PC
 # =====================================================================
@@ -35,8 +81,8 @@ def run_ps(comando: str) -> str:
 
 
 @st.cache_data(ttl=60)
-def obtener_inventario_pc() -> dict:
-    """Recolecta hardware, edición de Windows/Linux, RAM y discos."""
+def obtener_inventario_host() -> dict:
+    """Recolecta hardware del host donde corre Streamlit (Windows local o Cloud Linux)."""
     if platform.system() != "Windows":
         mem = psutil.virtual_memory()
         disco = psutil.disk_usage("/")
@@ -47,7 +93,7 @@ def obtener_inventario_pc() -> dict:
 
         return {
             "Equipo": platform.node() or "streamlit-cloud-host",
-            "Windows": f"{platform.system()} {platform.release()} (Cloud)",
+            "Windows": f"{platform.system()} {platform.release()} (Servidor Cloud)",
             "Version": platform.python_version(),
             "Build": platform.machine(),
             "UptimeHoras": uptime_hs,
@@ -105,6 +151,13 @@ def obtener_inventario_pc() -> dict:
         return {"error": salida}
 
 
+def obtener_datos_activos() -> dict:
+    """Devuelve el JSON cargado por el usuario si existe, o el inventario del host."""
+    if "datos_cliente_json" in st.session_state and st.session_state.datos_cliente_json:
+        return st.session_state.datos_cliente_json
+    return obtener_inventario_host()
+
+
 def generar_pdf_reporte(texto_reporte: str) -> bytes:
     """Convierte el reporte de texto a un archivo PDF descargable."""
     pdf = FPDF()
@@ -115,7 +168,6 @@ def generar_pdf_reporte(texto_reporte: str) -> bytes:
     pdf.cell(0, 8, f"Generado el: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ln=True)
     pdf.ln(4)
 
-    # Limpiamos caracteres no compatibles con Latin-1 estándar
     texto_limpio = texto_reporte.encode("latin-1", "replace").decode("latin-1")
     pdf.set_font("Courier", "", 10)
     pdf.multi_cell(0, 6, texto_limpio)
@@ -123,30 +175,48 @@ def generar_pdf_reporte(texto_reporte: str) -> bytes:
 
 
 # =====================================================================
-# 2. HERRAMIENTAS DEL AGENTE 1 (SOPORTE LOCAL REAL EN WINDOWS)
+# 2. HERRAMIENTAS DEL AGENTE 1 (SOPORTE LOCAL O VÍA JSON DEL CLIENTE)
 # =====================================================================
 
 def probar_red(destino: str = "8.8.8.8") -> str:
-    """Prueba conectividad real (ping) y latencia hacia una IP o dominio."""
+    """Prueba conectividad (ping) y latencia desde el JSON cargado o equipo local."""
+    datos_json = st.session_state.get("datos_cliente_json")
+    if datos_json and "Red" in datos_json:
+        return json.dumps(datos_json["Red"], ensure_ascii=False)
+
     if not re.match(r"^[a-zA-Z0-9\.\-]{3,50}$", destino):
         return json.dumps({"error": "Destino inválido."})
     cmd = f"Test-Connection -ComputerName {destino} -Count 2 | Select-Object Address, ResponseTime | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"online": False, "destino": destino, "nota": "Comando PowerShell no disponible en entorno Cloud"})
+    return salida if salida else json.dumps({"online": False, "destino": destino, "nota": "Sube el JSON de tu PC para ver la conectividad real del cliente."})
 
 
 def revisar_servicio(nombre_servicio: str) -> str:
     """Consulta el estado de un servicio de Windows (ej. Spooler, Dnscache, wuauserv)."""
+    datos_json = st.session_state.get("datos_cliente_json")
+    if datos_json and "Servicios" in datos_json:
+        for srv in datos_json["Servicios"]:
+            if srv.get("Name", "").lower() == nombre_servicio.lower():
+                return json.dumps(srv, ensure_ascii=False)
+        return json.dumps({"servicio": nombre_servicio, "servicios_recolectados": datos_json["Servicios"]}, ensure_ascii=False)
+
     if not re.match(r"^[a-zA-Z0-9_\-]{2,40}$", nombre_servicio):
         return json.dumps({"error": "Nombre de servicio inválido."})
     cmd = f"Get-Service -Name '{nombre_servicio}' -ErrorAction SilentlyContinue | Select-Object Name, DisplayName, Status | ConvertTo-Json"
     salida = run_ps(cmd)
-    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio, "nota": "Servicios de Windows no disponibles en entorno Cloud"})
+    return salida if salida else json.dumps({"existe": False, "servicio": nombre_servicio, "nota": "Sube el JSON de tu PC para auditar servicios de Windows."})
 
 
 def revisar_estado_general() -> str:
-    """Devuelve uso actual de CPU, RAM, discos y últimos 3 errores críticos de Windows."""
-    info = obtener_inventario_pc()
+    """Devuelve uso actual de CPU, RAM, discos y últimos errores críticos de Windows."""
+    datos_json = st.session_state.get("datos_cliente_json")
+    if datos_json:
+        return json.dumps({
+            "inventario": datos_json,
+            "ultimos_errores": datos_json.get("UltimosErrores", [])
+        }, ensure_ascii=False)
+
+    info = obtener_inventario_host()
     cmd_eventos = """
     Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2} -MaxEvents 3 -ErrorAction SilentlyContinue |
     Select-Object TimeCreated, Id, ProviderName, @{Name='Mensaje';Expression={$_.Message.Substring(0, [Math]::Min(120, $_.Message.Length))}} |
@@ -156,14 +226,13 @@ def revisar_estado_general() -> str:
     return json.dumps({"inventario": info, "ultimos_errores": eventos or "Sin eventos Windows (Entorno Cloud)"}, ensure_ascii=False)
 
 
-# Acciones rápidas de reparación
 def reparar_dns() -> str:
     res = run_ps("Clear-DnsClientCache; 'Caché DNS vaciada correctamente.'")
-    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
+    return res if res else "Ejecuta 'ipconfig /flushdns' en tu PC Windows (acción remota bloqueada por navegador)."
 
 def reiniciar_impresion() -> str:
     res = run_ps("Restart-Service -Name Spooler -Force; 'Servicio de cola de impresión reiniciado.'")
-    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
+    return res if res else "Ejecuta 'Restart-Service Spooler' en tu PC Windows (acción remota bloqueada por navegador)."
 
 def limpiar_temporales() -> str:
     cmd = """
@@ -173,7 +242,7 @@ def limpiar_temporales() -> str:
     "Limpieza completada. Se liberaron aprox. $liberadoMB MB de archivos temporales."
     """
     res = run_ps(cmd)
-    return res if res else "Acción disponible solo ejecutando el portal localmente en Windows."
+    return res if res else "Ejecuta el limpiador de temporales localmente en tu PC Windows."
 
 
 # =====================================================================
@@ -219,13 +288,48 @@ def check_ad_user_status(username: str) -> str:
 
 
 # =====================================================================
-# 4. INTERFAZ WEB UNIFICADA (4 PESTAÑAS)
+# 4. INTERFAZ WEB UNIFICADA (SIDEBAR + 4 PESTAÑAS)
 # =====================================================================
 
 st.set_page_config(page_title="Portal Integral IT", page_icon="🛡️", layout="wide")
 
+with st.sidebar:
+    st.header("📥 Agente Cliente Windows")
+    st.write("Para analizar tu propia PC desde la nube:")
+    st.download_button(
+        label="1️⃣ Descargar recolector_pc.ps1",
+        data=SCRIPT_RECOLECTOR_PS1,
+        file_name="recolector_pc.ps1",
+        mime="text/plain",
+        use_container_width=True
+    )
+    st.caption("Ejecútalo con clic derecho > *Ejecutar con PowerShell*. Creará un `.json` en tu Escritorio.")
+
+    archivo_json = st.file_uploader("2️⃣ Sube el diagnóstico (.json)", type=["json"])
+    if archivo_json is not None:
+        try:
+            contenido = json.load(archivo_json)
+            if "Equipo" in contenido and "Windows" in contenido:
+                st.session_state.datos_cliente_json = contenido
+                st.success(f"Equipo cargado: `{contenido['Equipo']}`")
+            else:
+                st.error("El archivo JSON no tiene el formato del recolector.")
+        except Exception as e:
+            st.error(f"Error leyendo JSON: {e}")
+
+    if st.session_state.get("datos_cliente_json"):
+        if st.button("🗑️ Quitar JSON y volver al host", use_container_width=True):
+            del st.session_state["datos_cliente_json"]
+            st.rerun()
+
 st.title("🛡️ Portal Integral de Soporte y Automatización IT")
 st.caption("Autoservicio de diagnóstico local, inventario descargable y Agente Clasificador de Tickets Nivel 3.")
+
+if st.session_state.get("datos_cliente_json"):
+    d_cli = st.session_state.datos_cliente_json
+    st.success(f"🖥️ Analizando datos reales del equipo remoto: **{d_cli.get('Equipo')}** (Recolectado el {d_cli.get('FechaRecoleccion', 'N/A')})")
+elif platform.system() != "Windows":
+    st.info("☁️ Estás viendo los recursos del contenedor en la nube. Descarga y sube el `.json` desde el menú lateral izquierdo para analizar tu PC Windows.")
 
 tab_equipo, tab_usuario, tab_triage, tab_bench = st.tabs([
     "🖥️ Mi Equipo y Reportes",
@@ -246,7 +350,7 @@ with tab_equipo:
             st.cache_data.clear()
             st.rerun()
 
-    info = obtener_inventario_pc()
+    info = obtener_datos_activos()
 
     if "error" in info:
         st.error(f"Error leyendo sistema: {info['error']}")
@@ -259,7 +363,7 @@ with tab_equipo:
 
         st.info(f"**CPU:** {info.get('CPU', 'N/A')}  |  **Host:** `{info.get('Equipo', 'N/A')}`")
 
-        ram_total = info.get("RAM_Total_GB", 1)
+        ram_total = info.get("RAM_Total_GB", 1) or 1
         ram_libre = info.get("RAM_Libre_GB", 0)
         ram_usada = round(ram_total - ram_libre, 1)
         pct_ram = min(max(ram_usada / ram_total, 0.0), 1.0)
@@ -359,11 +463,11 @@ with tab_usuario:
         if not texto_final.strip():
             st.warning("Escribe o selecciona un problema.")
         else:
-            with st.spinner("Ejecutando pruebas reales en tu equipo..."):
+            with st.spinner("Ejecutando pruebas y analizando telemetría del equipo..."):
                 try:
                     instrucciones = (
                         "Eres un asistente amigable de soporte técnico para usuarios de Windows. "
-                        "Usa las herramientas disponibles para revisar el equipo real antes de responder. "
+                        "Usa las herramientas disponibles para revisar el equipo antes de responder. "
                         "Habla en lenguaje claro y sin tecnicismos innecesarios. Estructura tu respuesta en:\n"
                         "1. **Qué revisé en tu PC**\n"
                         "2. **Qué encontré**\n"
@@ -489,7 +593,7 @@ with tab_triage:
 # ---------------------------------------------------------------------
 with tab_bench:
     st.subheader("⚡ Prueba de Rendimiento de CPU y SSD")
-    st.write("Mide la capacidad de cálculo de tu procesador y la tasa de transferencia real de tu disco.")
+    st.write("Mide la capacidad de cálculo de tu procesador y la tasa de transferencia real de tu disco (en el equipo donde corre la app).")
 
     if st.button("▶️ Iniciar Benchmark", type="primary"):
         with st.spinner("Ejecutando test de CPU y 150 MB en disco..."):
